@@ -12,7 +12,6 @@ import os
 import sys
 import uuid
 from datetime import datetime
-from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv, find_dotenv
@@ -24,13 +23,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
-from langchain_postgres import PostgresChatMessageHistory
-import psycopg
 
-# LANGFUSE ▶ Importar cliente singleton, decorador @observe y propagación de atributos
-from langfuse import Langfuse, get_client, observe, propagate_attributes
-# LANGFUSE ▶ Importar el CallbackHandler que intercepta todas las llamadas de LangChain
+# LANGFUSE ▶ Decoradores para anidar observaciones bajo un trace raíz
+from langfuse import observe, propagate_attributes
+# LANGFUSE ▶ CallbackHandler que intercepta todas las llamadas de LangChain
 from langfuse.langchain import CallbackHandler
+
+# Cliente Langfuse singleton (Langfuse() + get_client() → observability/)
+from observability.langfuse_setup import langfuse_client
 
 # Importar tools desde la carpeta tools/
 from tools.Base_de_conocimiento import buscar_datapath
@@ -43,37 +43,11 @@ from guardrails.input_guardrail import verificar_input_guardrail, respuesta_bloq
 # Importar evaluador LLM-as-a-Judge (módulo evaluation/)
 from evaluation.llm_judge import evaluar_con_llm_judge
 
-# ============================================
-# 1. CONFIGURACIÓN DE BASE DE DATOS (Histórico)
-# ============================================
-DB_USER = os.getenv("DB_USER")
-DB_PASSWORD = os.getenv("DB_PASSWORD")
-DB_HOST = os.getenv("DB_HOST")
-DB_PORT = os.getenv("DB_PORT", "5432")
-DB_NAME = os.getenv("DB_NAME", "postgres")
-
-if not all([DB_USER, DB_PASSWORD, DB_HOST]):
-    raise ValueError(
-        "❌ Faltan variables de base de datos en .env\n"
-        "Requeridas: DB_USER, DB_PASSWORD, DB_HOST"
-    )
-
-DATABASE_URL = f"postgresql://{DB_USER}:{quote_plus(DB_PASSWORD)}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-
-print(f"🔌 Conectando como: {DB_USER}@{DB_HOST}:{DB_PORT}/{DB_NAME}")
+# Histórico de conversación (PostgreSQL) → módulo memory/
+from memory.chat_history import get_session_history
 
 # ============================================
-# LANGFUSE: INICIALIZACIÓN DEL CLIENTE
-# ============================================
-# LANGFUSE ▶ Lee LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY y LANGFUSE_BASE_URL desde .env
-# LANGFUSE ▶ Crea el cliente Singleton una sola vez al arrancar el módulo
-Langfuse()
-# LANGFUSE ▶ get_client() devuelve la instancia Singleton ya inicializada
-langfuse_client = get_client()
-print(f"📊 Langfuse conectado: {os.getenv('LANGFUSE_BASE_URL', 'https://cloud.langfuse.com')}")
-
-# ============================================
-# 2. LISTA DE TOOLS DISPONIBLES
+# 1. LISTA DE TOOLS DISPONIBLES
 # ============================================
 tools = [
     buscar_datapath,      # Base de conocimiento DATAPATH
@@ -82,13 +56,38 @@ tools = [
 ]
 
 # ============================================
-# 3. CONFIGURACIÓN DEL MODELO CON TOOLS
+# 2. CONFIGURACIÓN DEL MODELO CON TOOLS
 # ============================================
-chat = init_chat_model("gpt-4.1", temperature=0.7)
+# init_chat_model() es un factory de LangChain: según LLM_PROVIDER instancia la
+# clase correcta (ChatOpenAI, ChatOllama, etc.) y le pasa los kwargs extra.
+# Se leen SIEMPRE del .env — sin defaults silenciosos, para garantizar que nunca
+# se use OpenAI por accidente cuando se quiere modelo local (o viceversa).
+# OPENAI_API_KEY es otra variable aparte y solo la usan embeddings + LLM-judge.
+LLM_MODEL = os.getenv("LLM_MODEL")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL")   # opcional (si el provider lo requiere, se pasa)
+LLM_API_KEY = os.getenv("LLM_API_KEY")     # opcional (LMStudio acepta cualquier string; Ollama no la necesita)
+
+if not LLM_MODEL or not LLM_PROVIDER:
+    raise ValueError(
+        "❌ Faltan variables del LLM principal en .env\n"
+        "Requeridas: LLM_MODEL, LLM_PROVIDER\n"
+        "Opcionales: LLM_BASE_URL, LLM_API_KEY\n"
+        "Ver .env.example para ejemplos (OpenAI / LMStudio / Ollama)."
+    )
+
+_llm_kwargs: dict = {"temperature": 0.7}
+if LLM_BASE_URL:
+    _llm_kwargs["base_url"] = LLM_BASE_URL
+if LLM_API_KEY:
+    _llm_kwargs["api_key"] = LLM_API_KEY
+
+chat = init_chat_model(LLM_MODEL, model_provider=LLM_PROVIDER, **_llm_kwargs)
 chat_con_tools = chat.bind_tools(tools)
+print(f"🧠 LLM: {LLM_PROVIDER}:{LLM_MODEL}" + (f" @ {LLM_BASE_URL}" if LLM_BASE_URL else ""))
 
 # ============================================
-# 4. PROMPT DEL AGENTE + CONTEXTO FECHA/HORA
+# 3. PROMPT DEL AGENTE + CONTEXTO FECHA/HORA
 # ============================================
 AGENT_TIMEZONE = os.getenv("AGENT_TIMEZONE", "America/Lima")
 
@@ -170,32 +169,9 @@ system_prompt = lf_prompt.compile()   # sin variables; si tuvieras usa compile(v
 print(f"📝 Prompt cargado desde Langfuse: versión {lf_prompt.version}")
 
 # ============================================
-# 5. CREAR TABLA DE HISTORIAL
+# 4. FUNCIÓN DE CHAT CON AGENTE + TOOLS + LANGFUSE
 # ============================================
-def crear_tabla_historial():
-    try:
-        sync_connection = psycopg.connect(DATABASE_URL)
-        PostgresChatMessageHistory.create_tables(sync_connection, "chat_history")
-        sync_connection.close()
-    except Exception as e:
-        print(f"⚠️ Nota sobre tabla: {e}")
-
-crear_tabla_historial()
-
-# ============================================
-# 6. HISTÓRICO DE CONVERSACIÓN
-# ============================================
-def get_session_history(session_id: str) -> PostgresChatMessageHistory:
-    sync_connection = psycopg.connect(DATABASE_URL)
-    return PostgresChatMessageHistory(
-        "chat_history",
-        session_id,
-        sync_connection=sync_connection
-    )
-
-# ============================================
-# 7. FUNCIÓN DE CHAT CON AGENTE + TOOLS + LANGFUSE
-# ============================================
+# (El histórico vive ahora en memory/chat_history.py — se importa al inicio.)
 # LANGFUSE ▶ @observe() convierte esta función en un Trace raíz en Langfuse.
 #             Cada llamada a chat_con_agente() generará una traza independiente
 #             que agrupa todas las observaciones del turno (LLM calls, tools, etc.)
@@ -276,7 +252,7 @@ def chat_con_agente(
         session_id=session_id,                               # LANGFUSE v4 ▶ agrupa trazas por conversación
         user_id=f"conv-{session_id[:8]}",                    # LANGFUSE v4 ▶ identifica al usuario en métricas
         tags=["produccion", "chatwoot", "databot"],          # LANGFUSE v4 ▶ etiquetas para filtrar
-        metadata={"modelo": "gpt-4.1"},                      # LANGFUSE v4 ▶ dict[str,str] obligatorio en v4
+        metadata={"modelo": f"{LLM_PROVIDER}:{LLM_MODEL}"},  # LANGFUSE v4 ▶ dict[str,str] obligatorio en v4
     ):
         # LANGFUSE ▶ config={"callbacks": [langfuse_handler]} activa el tracing en esta
         #             invocación: captura el prompt, la respuesta, los tokens y la latencia.
@@ -284,14 +260,18 @@ def chat_con_agente(
 
         # Procesar tool calls si existen
         if response.tool_calls:
+            print(f"   🛠️  El LLM decidió llamar {len(response.tool_calls)} tool(s)")
             tool_results = []
-            for tool_call in response.tool_calls:
+            for idx, tool_call in enumerate(response.tool_calls, 1):
                 tool_name = tool_call["name"]
                 tool_args = tool_call["args"]
+                print(f"   🛠️  [{idx}/{len(response.tool_calls)}] → {tool_name}(args={tool_args})")
 
                 for t in tools_turno:
                     if t.name == tool_name:
                         result = t.invoke(tool_args)
+                        preview = (str(result)[:150] + "…") if len(str(result)) > 150 else str(result)
+                        print(f"   🛠️  [{idx}/{len(response.tool_calls)}] ← {tool_name} → {preview}")
                         tool_results.append({
                             "tool_call_id": tool_call["id"],
                             "result": result,
@@ -310,6 +290,7 @@ def chat_con_agente(
             final_response = chat_turno.invoke(messages, config={"callbacks": [langfuse_handler]})
             respuesta_final = final_response.content
         else:
+            print("   💬 El LLM respondió directamente (sin llamar tools)")
             respuesta_final = response.content
 
     # LANGFUSE v4 ▶ set_current_trace_io()
@@ -334,7 +315,7 @@ def chat_con_agente(
 
 
 # ============================================
-# 8. LOOP DE CONVERSACIÓN
+# 5. LOOP DE CONVERSACIÓN
 # ============================================
 def main():
     print("=" * 60)
