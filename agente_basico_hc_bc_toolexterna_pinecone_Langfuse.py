@@ -43,8 +43,11 @@ from guardrails.input_guardrail import verificar_input_guardrail, respuesta_bloq
 # Importar evaluador LLM-as-a-Judge (módulo evaluation/)
 from evaluation.llm_judge import evaluar_con_llm_judge
 
-# Histórico de conversación (PostgreSQL) → módulo memory/
-from memory.chat_history import get_session_history
+# Histórico de conversación (PostgreSQL) desde chat_history/
+from chat_history import crear_tabla_historial, get_session_history
+
+# Config del modelo (desacoplada del código) desde model_config/
+from model_config import load_model_config
 
 # ============================================
 # 1. LISTA DE TOOLS DISPONIBLES
@@ -76,7 +79,10 @@ if not LLM_MODEL or not LLM_PROVIDER:
         "Ver .env.example para ejemplos (OpenAI / LMStudio / Ollama)."
     )
 
-_llm_kwargs: dict = {"temperature": 0.7}
+# La temperatura y los parámetros de memoria viven en model_config/model.yaml
+# (provider/model/keys siguen en .env por el diseño multi-proveedor local).
+_model_cfg = load_model_config()
+_llm_kwargs: dict = {"temperature": _model_cfg["llm"]["temperature"]}
 if LLM_BASE_URL:
     _llm_kwargs["base_url"] = LLM_BASE_URL
 if LLM_API_KEY:
@@ -169,9 +175,15 @@ system_prompt = lf_prompt.compile()   # sin variables; si tuvieras usa compile(v
 print(f"📝 Prompt cargado desde Langfuse: versión {lf_prompt.version}")
 
 # ============================================
+# CREAR TABLA DE HISTORIAL (chat_history/)
+# ============================================
+# El backend de persistencia vive en chat_history/postgres_store.py
+crear_tabla_historial()
+
+# ============================================
 # 4. FUNCIÓN DE CHAT CON AGENTE + TOOLS + LANGFUSE
 # ============================================
-# (El histórico vive ahora en memory/chat_history.py — se importa al inicio.)
+# (El histórico vive ahora en chat_history/postgres_store.py — se importa al inicio.)
 # LANGFUSE ▶ @observe() convierte esta función en un Trace raíz en Langfuse.
 #             Cada llamada a chat_con_agente() generará una traza independiente
 #             que agrupa todas las observaciones del turno (LLM calls, tools, etc.)
